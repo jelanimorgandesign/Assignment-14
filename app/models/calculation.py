@@ -22,6 +22,9 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship, declared_attr
 from sqlalchemy.ext.declarative import declared_attr
 from app.database import Base
+from app.core.logging_config import get_logger
+
+logger = get_logger(__name__)
 
 class AbstractCalculation:
     """
@@ -173,6 +176,7 @@ class AbstractCalculation:
         Raises:
             ValueError: If the calculation_type is not supported
         """
+        logger.debug(f"Creating calculation: type={calculation_type}, user_id={user_id}, inputs={inputs}")
         calculation_classes = {
             'addition': Addition,
             'subtraction': Subtraction,
@@ -181,8 +185,12 @@ class AbstractCalculation:
         }
         calculation_class = calculation_classes.get(calculation_type.lower())
         if not calculation_class:
+            logger.warning(f"Unsupported calculation type requested: {calculation_type}")
             raise ValueError(f"Unsupported calculation type: {calculation_type}")
-        return calculation_class(user_id=user_id, inputs=inputs)
+        
+        instance = calculation_class(user_id=user_id, inputs=inputs)
+        logger.debug(f"Calculation instance created: type={calculation_type}")
+        return instance
 
     def get_result(self) -> float:
         """

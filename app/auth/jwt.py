@@ -14,8 +14,10 @@ from app.schemas.token import TokenType
 from app.database import get_db
 from sqlalchemy.orm import Session
 from app.models.user import User
+from app.core.logging_config import get_logger, log_exception
 
 settings = get_settings()
+logger = get_logger(__name__)
 
 # Password hashing
 pwd_context = CryptContext(
@@ -42,6 +44,7 @@ def create_token(
     """
     Create a JWT token (access or refresh).
     """
+    logger.debug(f"Creating {token_type.value} token for user_id={user_id}")
     if expires_delta:
         expire = datetime.now(timezone.utc) + expires_delta
     else:
@@ -72,8 +75,11 @@ def create_token(
     )
 
     try:
-        return jwt.encode(to_encode, secret, algorithm=settings.ALGORITHM)
+        token = jwt.encode(to_encode, secret, algorithm=settings.ALGORITHM)
+        logger.info(f"Token created successfully: type={token_type.value}, user_id={user_id}")
+        return token
     except Exception as e:
+        log_exception(logger, f"Failed to create {token_type.value} token", e, user_id=user_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Could not create token: {str(e)}"
@@ -87,6 +93,7 @@ async def decode_token(
     """
     Decode and verify a JWT token.
     """
+    logger.debug(f"Decoding {token_type.value} token")
     try:
         secret = (
             settings.JWT_SECRET_KEY 
@@ -102,6 +109,7 @@ async def decode_token(
         )
         
         if payload.get("type") != token_type.value:
+            logger.warning(f"Invalid token type: expected {token_type.value}, got {payload.get('type')}")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid token type",
@@ -109,21 +117,25 @@ async def decode_token(
             )
             
         if await is_blacklisted(payload["jti"]):
+            logger.warning(f"Attempt to use blacklisted token: jti={payload['jti']}")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Token has been revoked",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-            
+        
+        logger.debug(f"Token decoded successfully: user_id={payload.get('sub')}")
         return payload
         
     except jwt.ExpiredSignatureError:
+        logger.warning("Token validation failed: token has expired")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token has expired",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    except JWTError:
+    except JWTError as e:
+        logger.warning(f"Token validation failed: {str(e)}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not validate credentials",
@@ -144,20 +156,24 @@ async def get_current_user(
         
         user = db.query(User).filter(User.id == user_id).first()
         if user is None:
+            logger.warning(f"User not found for token: user_id={user_id}")
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="User not found"
             )
             
         if not user.is_active:
+            logger.warning(f"Inactive user attempted access: user_id={user_id}")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Inactive user"
             )
-            
+        
+        logger.debug(f"User authenticated from token: user_id={user_id}")
         return user
         
     except Exception as e:
+        logger.error(f"Failed to get current user from token: {str(e)}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(e),

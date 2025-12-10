@@ -4,8 +4,10 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from app.schemas.user import UserResponse
 from app.models.user import User
+from app.core.logging_config import get_logger
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/token")
+logger = get_logger(__name__)
 
 def get_current_user(
     token: str = Depends(oauth2_scheme)
@@ -74,8 +76,10 @@ def get_current_active_user(
     Dependency to ensure that the current user is active.
     """
     if not current_user.is_active:
+        logger.warning(f"Inactive user attempted access: user_id={current_user.id}")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Inactive user"
         )
+    logger.debug(f"Active user validated: user_id={current_user.id}")
     return current_user

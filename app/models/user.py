@@ -23,8 +23,10 @@ from sqlalchemy.orm import relationship
 from app.core.config import get_settings
 from app.database import Base
 from app.models.calculation import Calculation
+from app.core.logging_config import get_logger
 
 settings = get_settings()
+logger = get_logger(__name__)
 
 def utcnow():
     """
@@ -175,8 +177,10 @@ class User(Base):
         Raises:
             ValueError: If password is invalid or username/email already exists
         """
+        logger.info(f"Attempting to register user: username={user_data.get('username')}, email={user_data.get('email')}")
         password = user_data.get("password")
         if not password or len(password) < 6:
+            logger.warning(f"Registration failed: password too short for username={user_data.get('username')}")
             raise ValueError("Password must be at least 6 characters long")
         
         # Check for duplicate email or username
@@ -184,6 +188,7 @@ class User(Base):
             or_(cls.email == user_data["email"], cls.username == user_data["username"])
         ).first()
         if existing_user:
+            logger.warning(f"Registration failed: duplicate username or email - {user_data.get('username')}/{user_data.get('email')}")
             raise ValueError("Username or email already exists")
         
         # Create new user instance
@@ -198,6 +203,7 @@ class User(Base):
             is_verified=False
         )
         db.add(user)
+        logger.info(f"User registered in database: username={user.username}, email={user.email}")
         return user
 
     @classmethod
@@ -213,16 +219,24 @@ class User(Base):
         Returns:
             dict: Authentication result with tokens and user data, or None if authentication fails
         """
+        logger.debug(f"Authentication attempt for: {username_or_email}")
         user = db.query(cls).filter(
             or_(cls.username == username_or_email, cls.email == username_or_email)
         ).first()
 
-        if not user or not user.verify_password(password):
+        if not user:
+            logger.warning(f"Authentication failed: user not found - {username_or_email}")
+            return None
+            
+        if not user.verify_password(password):
+            logger.warning(f"Authentication failed: invalid password for user {username_or_email}")
             return None
 
         # Update the last_login timestamp
         user.last_login = utcnow()
         db.flush()
+        
+        logger.info(f"User authenticated successfully: user_id={user.id}, username={user.username}")
 
         # Generate tokens
         access_token = cls.create_access_token({"sub": str(user.id)})

@@ -39,6 +39,10 @@ from app.schemas.calculation import CalculationBase, CalculationResponse, Calcul
 from app.schemas.token import TokenResponse  # API token schema
 from app.schemas.user import UserCreate, UserResponse, UserLogin  # User schemas
 from app.database import Base, get_db, engine  # Database connection
+from app.core.logging_config import setup_logging, get_logger, log_request_info, log_exception  # Logging
+
+# Initialize logger for this module
+logger = get_logger(__name__)
 
 
 # ------------------------------------------------------------------------------
@@ -56,11 +60,30 @@ async def lifespan(app: FastAPI):
     Args:
         app: FastAPI application instance
     """
-    print("Creating tables...")
-    Base.metadata.create_all(bind=engine)
-    print("Tables created successfully!")
+    # Initialize logging
+    from app.core.config import get_settings
+    settings = get_settings()
+    setup_logging(
+        log_level=settings.LOG_LEVEL,
+        log_file=settings.LOG_FILE,
+        max_bytes=settings.LOG_MAX_BYTES,
+        backup_count=settings.LOG_BACKUP_COUNT
+    )
+    logger.info("Application startup initiated")
+    
+    try:
+        logger.info("Creating database tables...")
+        Base.metadata.create_all(bind=engine)
+        logger.info("Database tables created successfully")
+    except Exception as e:
+        logger.critical(f"Failed to create database tables: {str(e)}", exc_info=True)
+        raise
+    
+    logger.info("Application startup complete")
     yield  # This is where application runs
-    # Cleanup code would go here (after yield), but we don't need any
+    
+    # Cleanup on shutdown
+    logger.info("Application shutdown initiated")
 
 # Initialize the FastAPI application with metadata and lifespan
 app = FastAPI(
@@ -166,9 +189,34 @@ def edit_calculation_page(request: Request, calc_id: str):
 # Health Endpoint
 # ------------------------------------------------------------------------------
 @app.get("/health", tags=["health"])
-def read_health():
-    """Health check."""
-    return {"status": "ok"}
+def read_health(db: Session = Depends(get_db)):
+    """
+    Health check endpoint.
+    
+    Checks:
+    - API is responding
+    - Database connection is working
+    - Returns system status
+    """
+    try:
+        # Test database connectivity
+        db.execute("SELECT 1")
+        logger.debug("Health check: database connection successful")
+        return {
+            "status": "healthy",
+            "database": "connected",
+            "service": "calculation-api"
+        }
+    except Exception as e:
+        logger.error(f"Health check failed: database connection error - {str(e)}")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "database": "disconnected",
+                "error": str(e)
+            }
+        )
 
 
 # ------------------------------------------------------------------------------
@@ -184,15 +232,22 @@ def register(user_create: UserCreate, db: Session = Depends(get_db)):
     """
     Create a new user account.
     """
+    logger.info(f"Registration attempt for username: {user_create.username}, email: {user_create.email}")
     user_data = user_create.dict(exclude={"confirm_password"})
     try:
         user = User.register(db, user_data)
         db.commit()
         db.refresh(user)
+        logger.info(f"User registered successfully: user_id={user.id}, username={user.username}")
         return user
     except ValueError as e:
         db.rollback()
+        logger.warning(f"Registration failed for username {user_create.username}: {str(e)}")
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        db.rollback()
+        log_exception(logger, "Unexpected error during user registration", e, username=user_create.username)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Registration failed")
 
 
 # ------------------------------------------------------------------------------
@@ -204,8 +259,10 @@ def login_json(user_login: UserLogin, db: Session = Depends(get_db)):
     Login with JSON payload (username & password).
     Returns an access token, refresh token, and user info.
     """
+    logger.info(f"Login attempt for username: {user_login.username}")
     auth_result = User.authenticate(db, user_login.username, user_login.password)
     if auth_result is None:
+        logger.warning(f"Failed login attempt for username: {user_login.username}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password",
@@ -214,6 +271,7 @@ def login_json(user_login: UserLogin, db: Session = Depends(get_db)):
 
     user = auth_result["user"]
     db.commit()  # commit the last_login update
+    logger.info(f"User logged in successfully: user_id={user.id}, username={user.username}")
 
     # Ensure expires_at is timezone-aware
     expires_at = auth_result.get("expires_at")
@@ -275,6 +333,7 @@ def create_calculation(
     Create a new calculation for the authenticated user.
     Automatically computes the 'result'.
     """
+    logger.info(f"Creating calculation: user_id={current_user.id}, type={calculation_data.type}")
     try:
         new_calculation = Calculation.create(
             calculation_type=calculation_data.type,
@@ -286,13 +345,22 @@ def create_calculation(
         db.add(new_calculation)
         db.commit()
         db.refresh(new_calculation)
+        logger.info(f"Calculation created: calc_id={new_calculation.id}, user_id={current_user.id}, result={new_calculation.result}")
         return new_calculation
 
     except ValueError as e:
         db.rollback()
+        logger.warning(f"Invalid calculation data: user_id={current_user.id}, error={str(e)}")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e)
+        )
+    except Exception as e:
+        db.rollback()
+        log_exception(logger, "Error creating calculation", e, user_id=current_user.id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create calculation"
         )
 
 
@@ -305,7 +373,9 @@ def list_calculations(
     """
     List all calculations belonging to the current authenticated user.
     """
+    logger.debug(f"Fetching calculations for user_id={current_user.id}")
     calculations = db.query(Calculation).filter(Calculation.user_id == current_user.id).all()
+    logger.info(f"Retrieved {len(calculations)} calculations for user_id={current_user.id}")
     return calculations
 
 
@@ -319,9 +389,11 @@ def get_calculation(
     """
     Retrieve a single calculation by its UUID, if it belongs to the current user.
     """
+    logger.debug(f"Fetching calculation: calc_id={calc_id}, user_id={current_user.id}")
     try:
         calc_uuid = UUID(calc_id)
     except ValueError:
+        logger.warning(f"Invalid calculation ID format: {calc_id}")
         raise HTTPException(status_code=400, detail="Invalid calculation id format.")
 
     calculation = db.query(Calculation).filter(
@@ -329,8 +401,10 @@ def get_calculation(
         Calculation.user_id == current_user.id
     ).first()
     if not calculation:
+        logger.warning(f"Calculation not found: calc_id={calc_id}, user_id={current_user.id}")
         raise HTTPException(status_code=404, detail="Calculation not found.")
 
+    logger.info(f"Calculation retrieved: calc_id={calc_id}, user_id={current_user.id}")
     return calculation
 
 
@@ -345,9 +419,11 @@ def update_calculation(
     """
     Update the inputs (and thus the result) of a specific calculation.
     """
+    logger.info(f"Updating calculation: calc_id={calc_id}, user_id={current_user.id}")
     try:
         calc_uuid = UUID(calc_id)
     except ValueError:
+        logger.warning(f"Invalid calculation ID format for update: {calc_id}")
         raise HTTPException(status_code=400, detail="Invalid calculation id format.")
 
     calculation = db.query(Calculation).filter(
@@ -355,8 +431,10 @@ def update_calculation(
         Calculation.user_id == current_user.id
     ).first()
     if not calculation:
+        logger.warning(f"Calculation not found for update: calc_id={calc_id}, user_id={current_user.id}")
         raise HTTPException(status_code=404, detail="Calculation not found.")
 
+    old_result = calculation.result
     if calculation_update.inputs is not None:
         calculation.inputs = calculation_update.inputs
         calculation.result = calculation.get_result()
@@ -364,6 +442,7 @@ def update_calculation(
     calculation.updated_at = datetime.utcnow()
     db.commit()
     db.refresh(calculation)
+    logger.info(f"Calculation updated: calc_id={calc_id}, user_id={current_user.id}, old_result={old_result}, new_result={calculation.result}")
     return calculation
 
 
@@ -377,9 +456,11 @@ def delete_calculation(
     """
     Delete a calculation by its UUID, if it belongs to the current user.
     """
+    logger.info(f"Deleting calculation: calc_id={calc_id}, user_id={current_user.id}")
     try:
         calc_uuid = UUID(calc_id)
     except ValueError:
+        logger.warning(f"Invalid calculation ID format for deletion: {calc_id}")
         raise HTTPException(status_code=400, detail="Invalid calculation id format.")
 
     calculation = db.query(Calculation).filter(
@@ -387,10 +468,12 @@ def delete_calculation(
         Calculation.user_id == current_user.id
     ).first()
     if not calculation:
+        logger.warning(f"Calculation not found for deletion: calc_id={calc_id}, user_id={current_user.id}")
         raise HTTPException(status_code=404, detail="Calculation not found.")
 
     db.delete(calculation)
     db.commit()
+    logger.info(f"Calculation deleted successfully: calc_id={calc_id}, user_id={current_user.id}")
     return None
 
 
